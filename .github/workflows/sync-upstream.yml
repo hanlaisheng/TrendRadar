@@ -1,15 +1,22 @@
 name: Sync Upstream
 
-# ✅ 自动同步上游仓库更新
-# ✅ 定期检查 sansan0/TrendRadar 是否有新提交
-# ✅ 如果有更新，自动合并到 hanlaisheng/TrendRadar
-# ✅ 分叉时也能自动合并：代码用上游版本，配置文件保留 fork 定制
+# ✅ 把上游 sansan0/TrendRadar 的更新合并进本仓库（**只手动触发，不自动跑**）
+#
+# 为什么取消了每天自动同步（原来的 cron: '0 2 * * *'）：
+#   1) 11-27 ~ 11-29 连续三天失败，每天发一封 "All jobs have failed" 邮件。
+#      根因是上游新增了 .github/workflows/deploy-editor.yml：
+#        ! [remote rejected] master -> master
+#        (refusing to allow a GitHub App to create or update workflow
+#         `.github/workflows/deploy-editor.yml` without `workflows` permission)
+#      GITHUB_TOKEN 是 GitHub App 令牌，永远没有 workflows 权限；只要待推送的
+#      提交里含 .github/workflows/* 的新增或修改，push 必然被远端拒绝。
+#      → 本流程现在会在提交前把上游对 .github/workflows/ 的改动全部丢弃。
+#   2) 每天自动并上游未经我们验证的改动，是"昨天还能推、今天不推了"的最大变量
+#      （上游 v6.12 就曾把 RSS 分析与展示绑到同一开关，直接把推送打死）。
+#      → 改成手动触发：要升级时点一次，先看它改了什么，再决定要不要合。
 
 on:
-  schedule:
-    # 每天 UTC 02:00 执行（北京时间 10:00）
-    - cron: '0 2 * * *'
-  workflow_dispatch:  # 保留手动触发能力
+  workflow_dispatch:  # 只保留手动触发
 
 jobs:
   sync:
@@ -30,73 +37,54 @@ jobs:
           set +e
 
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          echo "=== TrendRadar Sync Upstream ==="
+          OURS_BEFORE=$(git rev-parse HEAD)
+          echo "=== TrendRadar Sync Upstream (手动) ==="
           echo "时间: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          echo ""
+          echo "合并前本地 HEAD: $OURS_BEFORE"
 
-          # 添加上游仓库
-          echo "[1/6] 添加上游仓库 remote..."
+          echo "[1/6] 添加上游 remote..."
           git remote add upstream https://github.com/sansan0/TrendRadar.git 2>/dev/null || true
 
-          # 获取上游更新
           echo "[2/6] 获取上游更新..."
-          git fetch upstream
-          FETCH_EXIT=$?
-          if [ $FETCH_EXIT -ne 0 ]; then
-            echo "❌ git fetch upstream 失败 (exit code: $FETCH_EXIT)"
+          if ! git fetch upstream; then
+            echo "❌ git fetch upstream 失败（网络问题，稍后手动重试即可）"
             exit 1
           fi
-          echo "✅ 上游 fetch 成功"
 
-          # 检查是否有新提交
           echo "[3/6] 检查分支状态..."
-          LOCAL=$(git rev-parse master 2>&1)
           UPSTREAM=$(git rev-parse upstream/master 2>&1)
           BASE=$(git merge-base master upstream/master 2>&1)
-
-          echo "  Local:  $LOCAL"
+          echo "  Local:    $OURS_BEFORE"
           echo "  Upstream: $UPSTREAM"
-          echo "  Base:  $BASE"
-          echo ""
+          echo "  Base:     $BASE"
 
           if [ "$UPSTREAM" = "$BASE" ]; then
             echo "✅ 已是最新，无需更新"
-            echo ""
-            echo "=== 同步完成：无需更新 ==="
             exit 0
           fi
 
-          # 无论分叉与否，都尝试合并
           echo "📥 有新更新，正在合并..."
-          echo "[4/6] 执行 git merge --allow-unrelated-histories..."
-
-          # 先尝试普通 merge
+          echo "[4/6] git merge upstream/master ..."
           git merge upstream/master --no-edit --allow-unrelated-histories
           MERGE_EXIT=$?
 
           if [ $MERGE_EXIT -ne 0 ]; then
             echo "⚠️  有合并冲突，自动解决中..."
-            echo ""
-
-            # 策略：代码文件用上游版本(theirs)，配置/workflow文件保留我们的(ours)
-            # 这些是我们要保留自定义的文件
+            # 策略：我们自己动过刀的文件保留本地版本，其余代码用上游版本
             OURS_FILES=(
               "config/config.yaml"
               "config/ai_interests.txt"
               "config/ai_analysis_prompt.txt"
-              # 这两个是「推送时间是否漏推」的命门：
-              # timeline.yaml 里是 06:00-12:00 / 12:00-18:00 / 18:00-23:00 三个宽桶，
-              # frequency_words.txt 里是贵金属/美联储/气候等 15 组关键词。
-              # 一旦被上游版本覆盖，就会退回窄窗口 + 缺关键词的旧状态（即"又不推送了"）。
+              # 这两个是「推送是否漏推」的命门：
+              # timeline.yaml 里是三个宽桶，frequency_words.txt 里是贵金属/美联储/气候等关键词组。
+              # 一旦被上游覆盖，就会退回窄窗口 + 缺关键词的旧状态（即"又不推送了"）。
               "config/timeline.yaml"
               "config/frequency_words.txt"
               ".github/workflows/crawler.yml"
               ".github/workflows/auto-checkin.yml"
-              # 以下是我们自己动过刀的代码文件：冲突时必须保留本地版本，
-              # 否则上游一同步就会把「12条精简报表/事实校验/板块标题」等改造冲掉。
-              # 代价是上游对这些文件的修复不会自动进来（需要人工比对合并）。
+              # 我们改造过的代码：12 条精简报表 / 事实校验 / 板块标题 / RSS 退避重试
               "trendradar/ai/analyzer.py"
               "trendradar/ai/formatter.py"
               "trendradar/ai/fact_check.py"
@@ -104,21 +92,14 @@ jobs:
               "trendradar/crawler/rss/fetcher.py"
             )
 
-            # 获取所有冲突文件列表
             CONFLICTS=$(git diff --name-only --diff-filter=U 2>/dev/null)
             echo "冲突文件: $CONFLICTS"
-            echo ""
 
-            # 对每个冲突文件进行解决
             for file in $CONFLICTS; do
               IS_OURS=false
               for ours_file in "${OURS_FILES[@]}"; do
-                if [ "$file" = "$ours_file" ]; then
-                  IS_OURS=true
-                  break
-                fi
+                if [ "$file" = "$ours_file" ]; then IS_OURS=true; break; fi
               done
-
               if [ "$IS_OURS" = true ]; then
                 echo "  保留我们的版本(ours): $file"
                 git checkout --ours "$file" 2>/dev/null
@@ -129,36 +110,47 @@ jobs:
               git add "$file" 2>/dev/null
             done
 
-            echo ""
-            echo "✅ 冲突已解决"
-
-            # 继续完成 merge
-            git commit --no-edit 2>/dev/null
-            COMMIT_EXIT=$?
-            if [ $COMMIT_EXIT -ne 0 ]; then
+            if ! git commit --no-edit; then
               echo "❌ 自动提交 merge commit 失败"
               git merge --abort 2>/dev/null || true
               exit 1
             fi
+            echo "✅ 冲突已解决"
           fi
 
-          echo "✅ 合并成功"
+          # ── 丢弃上游对 .github/workflows/ 与 editor/ 的改动 ────────────────
+          # .github/workflows：GITHUB_TOKEN 没有 workflows 权限，含 workflow 改动的提交
+          #   会被远端拒绝（11-27~11-29 每天失败就是这个原因），所以一律不接收。
+          # editor/：上游新塞进来的可视化配置编辑器（整坨前端工程），本仓库用不上。
+          echo "🧹 丢弃上游对 .github/workflows/ 与 editor/ 的改动..."
+          for d in ".github/workflows" "editor"; do
+            # 1) 删掉"合并前本仓库没有"的新增文件
+            git ls-tree -r --name-only HEAD -- "$d" 2>/dev/null | while read -r f; do
+              if ! git cat-file -e "$OURS_BEFORE:$f" 2>/dev/null; then
+                git rm -q -f "$f" 2>/dev/null
+              fi
+            done
+            # 2) 把"合并前就有"的文件恢复成本仓库版本
+            git checkout "$OURS_BEFORE" -- "$d" 2>/dev/null || true
+          done
 
-          # 推送
+          if git diff --cached --quiet; then
+            echo "ℹ️ 上游这次改动只涉及 workflows/editor，没有需要保留的内容"
+            git reset --hard "$OURS_BEFORE"
+            exit 0
+          fi
+          git commit --amend --no-edit 2>/dev/null || true
+
+          echo "本次实际合并进来的文件："
+          git diff --name-only "$OURS_BEFORE" HEAD | head -50
+
           echo "[5/6] 推送到 origin/master..."
-          git push origin master
-          PUSH_EXIT=$?
-          if [ $PUSH_EXIT -ne 0 ]; then
-            echo "❌ git push 失败 (exit code: $PUSH_EXIT)"
+          if ! git push origin master; then
+            echo "❌ git push 失败"
             exit 1
           fi
+          echo "✅ 已推送"
 
-          echo "✅ 合并成功并已推送"
-          echo ""
-
-          # 验证版本
           echo "[6/6] 验证版本..."
-          VERSION=$(cat version 2>/dev/null)
-          echo "  当前版本: v${VERSION}"
-          echo ""
-          echo "=== 同步完成：已合并上游更新 ==="
+          echo "  当前版本: v$(cat version 2>/dev/null)"
+          echo "=== 同步完成 ==="
